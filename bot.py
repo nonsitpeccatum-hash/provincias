@@ -65,17 +65,19 @@ async def _reply(update: Update, text: str, markup: InlineKeyboardMarkup | None 
 
 
 def catalog():
-    """Only registered age groups and controlled Spanish territories."""
+    """Keep the general directory separate from the age and territory map."""
     import re
     links = json.loads(os.getenv("RGE_GROUP_LINKS", "{}"))
+    generals = json.loads(os.getenv("RGE_GENERAL_LINKS", "{}"))
     chats = json.loads(os.getenv("RGE_GROUP_CHATS", "{}"))
     result = {}
     for g in CONFIG["groups"]:
         key = g["id"]
-        if not (g["category"] == "age" or
+        general = g["category"] in {"theme", "boys"}
+        if not (general or g["category"] == "age" or
                 (g["category"] == "territory" and g["status"] == "controlled")):
             continue
-        url = links.get(key, "")
+        url = (generals if general else links).get(key, "")
         if not re.fullmatch(r"https://t\.me/\+[\w-]{12,64}", url, re.ASCII):
             continue
         chat = chats.get(key)
@@ -84,6 +86,10 @@ def catalog():
         if any(x["url"] == url or (chat and x["chat_id"] == chat) for x in result.values()):
             raise ValueError("Destino duplicado")
         row = dict(g, enabled=True, status="controlled", url=url, chat_id=chat)
+        if key == "boys_presentacion":
+            row["label"] = "BOYS · Vestíbulo de presentación con foto"
+        if key == "theme_retos":
+            row["label"] = "Retos Gay · La Fábrica del Pecado"
         if key == "territory_andalucia_occidental":
             row["label"] = "Andalucía, Ceuta y Melilla"
         result[key] = row
@@ -107,12 +113,27 @@ def menu_for(groups, admin=False, spain=False):
     return InlineKeyboardMarkup(rows)
 
 
+def pending_check(context):
+    return "country" in context.user_data and not context.user_data.get("verified")
+
+
 async def directory(update, context):
     uid = update.effective_user.id
-    if uid not in ADMIN_IDS or not adult_profile(await get_user(uid)):
+    if uid not in ADMIN_IDS or pending_check(context) or not adult_profile(await get_user(uid)):
         await _reply(update, "Acceso reservado a administradores verificados. Usa /start para identificarte.")
         return
-    await _reply(update, "Administración · Grupos de edad y territoriales", menu_for(catalog().values(), True))
+    await _reply(update, "Administración · Grupos generales, de edad y territoriales", menu_for(catalog().values(), True))
+
+
+def general_groups(registry):
+    return [g for g in registry.values() if g["category"] in {"theme", "boys"}]
+
+
+async def general_directory(update, context):
+    if pending_check(context) or not adult_profile(await get_user(update.effective_user.id)):
+        await _reply(update, "Completa la comprobación de mayoría de edad con /start.")
+        return
+    await _reply(update, "Grupos generales para adultos", menu_for(general_groups(catalog())))
 
 
 async def retire_previous(api, uid, old, new, registry):
@@ -164,23 +185,23 @@ async def registered_profile(update, context, registry, *, age_step=False):
     if age_step and country == "ES" and previous and previous["country_code"] == "ES":
         province = previous["province"]
     band, groups = target_groups(CONFIG, country, province, year, list(registry.values()))
-    ids = [g["id"] for g in groups]
+    ids = [g["id"] for g in groups if g["category"] not in {"theme", "boys"}]
     if not any(g["category"] == "age" for g in groups) or (province and not any(g["category"] == "territory" for g in groups)):
-        await _reply(update, "Destino pendiente de verificación. Conservamos tu asignación anterior.")
+        await _reply(update, "Destino pendiente de verificación. Conservamos tu asignación anterior. Aquí tienes los grupos generales.", menu_for(general_groups(registry)))
         return
     if not await retire_previous(context.bot, uid, old, ids, registry):
         data.clear()
-        await _reply(update, "Cambio pendiente de permisos en el grupo anterior. No se ha concedido otro acceso. Vuelve a intentarlo con /start.")
+        await _reply(update, "Cambio pendiente de permisos en el grupo anterior. No se ha concedido otro acceso. Aquí tienes los grupos generales.", menu_for(general_groups(registry)))
         return
     await save_user(uid, user.username, country, province, year, band["id"], ids)
     data.clear()
-    await _reply(update, f"Tu rango es *{band['label']}*. Elige tu grupo.", menu_for(groups, spain=country == "ES"))
+    await _reply(update, f"Tu rango es *{band['label']}*. Aquí tienes tus grupos y los generales para adultos.", menu_for(groups, spain=country == "ES"))
 
 
 async def preview(update, context):
     """Private admin-only dry run. Never write profiles or change memberships."""
     uid = update.effective_user.id
-    if uid not in ADMIN_IDS or not adult_profile(await get_user(uid)):
+    if uid not in ADMIN_IDS or pending_check(context) or not adult_profile(await get_user(uid)):
         return
     if len(context.args) != 1 or not context.args[0].isascii() or not context.args[0].isdigit() or len(context.args[0]) != 4:
         await _reply(update, "Usa /prueba seguido del año de nacimiento.")
@@ -348,7 +369,7 @@ async def change_province(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await directory(update, context)
         return
     record = await get_user(query.from_user.id)
-    if not record or record["estado"] != "active" or record["country_code"] != "ES":
+    if pending_check(context) or not record or record["estado"] != "active" or record["country_code"] != "ES":
         await start(update, context)
         return
     context.user_data.update({"verified": True, "country": "ES", "birth_year": record["birth_year"]})
@@ -431,6 +452,7 @@ def main() -> None:
     app = Application.builder().token(token).post_init(on_startup).post_shutdown(on_shutdown).build()
     app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("miid", my_id, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("generales", general_directory, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("enlaces", directory, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("prueba", preview, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("stop", stop_notices, filters=filters.ChatType.PRIVATE))

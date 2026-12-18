@@ -50,8 +50,35 @@ class Roles(unittest.IsolatedAsyncioTestCase):
         self.c.bot.get_chat_member.return_value=NS(can_restrict_members=False)
         await self.age(40)
         self.assertEqual('18_30',self.db[444]['age_range'])
-        self.assertFalse(self.u.effective_message.reply_text.await_args.kwargs.get('reply_markup'))
+        self.assertEqual(self.buttons(),[])
     async def test_id(self):
         await bot.my_id(self.u,self.c)
         self.assertIn('444',self.u.effective_message.reply_text.await_args.args[0])
         self.assertNotIn(444,bot.ADMIN_IDS)
+
+    async def test_general(self):
+        keys = ['theme_hablar_sin_miedo','theme_conexiones_reales','theme_bears','theme_relatos','theme_retos','theme_intergeneracional','theme_decus_mensis','boys_presentacion']
+        general={key:'https://t.me/+testonly_'+key for key in keys}
+        with patch.dict(bot.os.environ,RGE_GENERAL_LINKS=json.dumps(general)):
+            for country in ('ES','MX'):
+                self.c.user_data={'country':country}
+                self.u.effective_message.text=str(year-25)
+                await bot.year_message(self.u,self.c)
+                self.assertEqual(len(self.buttons()),9)
+                self.assertTrue(set(general.values()) <= {b.url for b in self.buttons()})
+                self.assertEqual(self.db[444]['assigned_groups'],['age_18_30'])
+            self.c.bot.get_chat_member.return_value=NS(can_restrict_members=False)
+            await self.age(42)
+            self.assertEqual({b.url for b in self.buttons()},set(general.values()))
+            self.u.effective_user.id=445
+            await self.age(30)
+            self.assertEqual(len(self.buttons()),29)
+            await self.age(18)
+            await bot.general_directory(self.u,self.c)
+            self.assertFalse(self.u.effective_message.reply_text.await_args.kwargs.get('reply_markup'))
+            for uid in (444,445):
+                self.u.effective_user.id=uid
+                await self.age(16)
+                self.assertFalse(self.u.effective_message.reply_text.await_args.kwargs.get('reply_markup'))
+                await bot.general_directory(self.u,self.c)
+                self.assertFalse(self.u.effective_message.reply_text.await_args.kwargs.get('reply_markup'))
