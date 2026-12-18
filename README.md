@@ -1,86 +1,47 @@
-# Bot de Enrutamiento — Red Gay España
+# Bot Provincias + Presentación — prototipo de prueba
 
-Bot de Telegram que pregunta zona geográfica y rango de edad a cada usuario
-nuevo, y le entrega automáticamente los enlaces de:
-1. Su grupo de zona/provincia
-2. Su grupo de rango de edad
-3. Los grupos generales/temáticos (para todos)
+Esta rama no sustituye producción. Mantiene fuera del repositorio tokens, IDs y enlaces. El bot de Presentación sigue en los grupos hasta que el bot unificado esté añadido como administrador y se pruebe allí.
 
-Un usuario solo puede completar el registro **una vez**. Si vuelve a escribir
-`/start`, el bot le repite el mismo resultado de su primer registro — sin
-opción a cambiar de zona o edad.
+## Flujo y filtro
 
-## Estructura
+- Pide país y solo el año. Si la persona cumple 18 este año, pregunta únicamente si ya los cumplió. A menores no les entrega destinos y se guarda el estado `minor_blocked`.
+- España elige uno de los 17 territorios auditados; si está activado, recibe el territorial y las difusiones controladas que correspondan. No inventa 52 grupos.
+- Los países hispanos requieren grupo propio más Hispanoamérica, pero todos están sembrados como `to_create` o `confirm` y **no se ofrecen**.
+- Edad y temáticos están en la semilla pero desactivados hasta confirmación. BOYS marca presentación con foto.
+- El bot crea para cada persona un enlace que exige solicitud de unión y caduca en 24 horas. Solo aprueba solicitudes cuyo destino está asignado a esa persona; las demás se rechazan y quedan registradas.
+- Cambiar territorio expulsa y desbloquea el anterior. Cambiar edad expulsa y bloquea permanentemente el anterior. Ambas operaciones requieren permiso de restringir miembros y permanecen apagadas por defecto.
+- `/stop` desactiva avisos. `/aviso` está limitado a administradores y además necesita `NOTIFICATIONS_ENABLED=true`; en el servicio de prueba debe permanecer en `false`.
 
+## Configuración editable sin redeploy
+
+`groups_config.json` es solo la semilla inicial. En el arranque inserta en PostgreSQL los destinos que no existan. La tabla `destinos` es la fuente operativa: permite editar un destino sin cambiar la lógica ni desplegar. Para habilitar un destino se deben completar en la base:
+
+- `status=controlled`, `enabled=true` y `chat_id` real;
+- `filter_mode`, `bot_admin_verified=true` y `can_manage_join_requests=true`;
+- para territorio, país, Hispanoamérica y edad: `can_restrict_members=true`.
+
+Si falta alguno, el bot no lo ofrece y el informe debe marcarlo como **sin filtro real**.
+
+## Datos
+
+PostgreSQL crea/usa `usuarios`, `destinos`, `solicitudes_union` y `envios_avisos`. `usuarios` guarda el ID de Telegram, país, territorio, año, rango, grupos asignados, estado, consentimiento de avisos y alta. La conexión admite `DATABASE_URL` o el nombre histórico de Railway `URL_DE_LA_BASE_DE_DATOS`; no crea un servicio de pago.
+
+## Despliegue de prueba
+
+1. Crea un servicio aislado desde `codex/provincias-rebuild-prototype-20261218`, con un bot de pruebas distinto y una base/esquema de pruebas. No conectes el token de producción.
+2. Variables: `BOT_TOKEN`, una de `DATABASE_URL` o `URL_DE_LA_BASE_DE_DATOS`, `GROUPS_CONFIG_PATH=groups_config.json`, `ADMIN_TELEGRAM_IDS`, `MEMBERSHIP_ACTIONS_ENABLED=false`, `NOTIFICATIONS_ENABLED=false`.
+3. Usa grupos/cuentas de prueba para alta España, alta hispana, menor, cohorte 18, cambio territorial, cambio de edad y aprobación/rechazo de solicitud.
+4. Solo después de que cada destino tenga permiso confirmado, activa las operaciones de membresía en el servicio de prueba. Producción requiere autorización explícita y una revisión separada.
+
+### Reversión
+
+Detén o elimina únicamente el servicio de **prueba**; producción no cambia. Para revertir código, despliega la revisión anterior de ese servicio. No revocar ni cambiar el token de producción desde la rama de prueba.
+
+## Validación local
+
+```text
+python -m unittest discover -s tests -v
+python -m py_compile bot.py config.py policy.py database.py membership.py
 ```
-telegram-router-bot/
-├── bot.py              # Lógica del bot (handlers, conversación)
-├── database.py         # Conexión y queries a PostgreSQL
-├── data.py             # Zonas, edades y grupos generales (editar aquí)
-├── requirements.txt
-├── Procfile
-└── .env.example
-```
 
-## 1. Crear el bot en Telegram
-
-1. Habla con [@BotFather](https://t.me/BotFather)
-2. `/newbot` → elige nombre y username
-3. Guarda el **token** que te da (algo como `123456:ABC-DEF...`)
-
-## 2. Subir el código a GitHub
-
-```bash
-cd telegram-router-bot
-git init
-git add .
-git commit -m "Bot de enrutamiento por zona y edad"
-git branch -M main
-git remote add origin https://github.com/TU_USUARIO/telegram-router-bot.git
-git push -u origin main
-```
-
-## 3. Desplegar en Railway
-
-1. Entra a [railway.app](https://railway.app) → **New Project** → **Deploy from GitHub repo**
-2. Selecciona el repositorio que acabas de subir
-3. Añade el plugin de base de datos: **New** → **Database** → **Add PostgreSQL**
-4. En el servicio del bot (no en el de Postgres), ve a **Variables** y añade:
-   - `BOT_TOKEN` = el token de @BotFather
-   - `DATABASE_URL` = referencia la variable de Postgres así: `${{Postgres.DATABASE_URL}}`
-     (Railway te autocompleta esto si escribes `${{` en el campo de valor)
-5. Railway detectará el `Procfile` y arrancará el proceso `worker: python bot.py`
-6. Revisa los **Logs** del servicio: deberías ver:
-   ```
-   Pool de PostgreSQL creado correctamente.
-   Tabla 'usuarios' verificada/creada.
-   Bot listo. Pool de base de datos inicializado.
-   Iniciando polling...
-   ```
-
-## 4. Probar el bot
-
-1. Búscalo en Telegram por su username
-2. `/start` → debe mostrar los 19 botones de zona
-3. Elige una zona → debe mostrar los 5 botones de edad
-4. Elige una edad → debe enviar el mensaje final con los 3 bloques de enlaces
-5. Vuelve a mandar `/start` → debe repetir el mismo resultado, sin dejarte elegir de nuevo
-
-## Comando de administración
-
-`/status` — muestra cuántos usuarios se han registrado en total. Útil para
-verificar que el bot está funcionando y para llevar métricas básicas sin
-entrar a la base de datos directamente.
-
-## Editar zonas, edades o grupos generales
-
-Todo el contenido editable está en `data.py`. Si necesitas:
-- Cambiar un enlace → edita el valor `"enlace"` correspondiente
-- Añadir una zona nueva → añade una entrada nueva al diccionario `ZONAS`
-  con una `callback_data` (clave) única, por ejemplo `"zona_nueva_zona"`
-- **Importante**: no cambies las claves (`callback_data`) de zonas/edades ya
-  publicadas si el bot lleva tiempo activo — los botones que la gente ya
-  recibió en chats antiguos dejarían de funcionar. Es seguro añadir nuevas
-  claves, pero evita renombrar las existentes.
-
-Después de editar `data.py`, haz `git push` y Railway redespliega automáticamente.
+En este equipo falta un intérprete Python real, por lo que las pruebas de ejecución quedan pendientes hasta correrlas en Railway o en un entorno Python.

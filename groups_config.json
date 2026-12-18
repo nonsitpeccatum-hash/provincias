@@ -1,0 +1,53 @@
+{
+  "version": 2,
+  "notice": "Semilla de destinos, sin IDs ni enlaces. Un destino solo se ofrece cuando está controlado, habilitado y tiene filtro real verificado.",
+  "countries": [
+    {"id":"ES","label":"España","kind":"spain"},{"id":"AR","label":"Argentina","kind":"hispanic"},{"id":"BO","label":"Bolivia","kind":"hispanic"},{"id":"CL","label":"Chile","kind":"hispanic"},{"id":"CO","label":"Colombia","kind":"hispanic"},{"id":"CR","label":"Costa Rica","kind":"hispanic"},{"id":"CU","label":"Cuba","kind":"hispanic"},{"id":"EC","label":"Ecuador","kind":"hispanic"},{"id":"SV","label":"El Salvador","kind":"hispanic"},{"id":"GQ","label":"Guinea Ecuatorial","kind":"hispanic"},{"id":"GT","label":"Guatemala","kind":"hispanic"},{"id":"HN","label":"Honduras","kind":"hispanic"},{"id":"MX","label":"México","kind":"hispanic"},{"id":"NI","label":"Nicaragua","kind":"hispanic"},{"id":"PA","label":"Panamá","kind":"hispanic"},{"id":"PY","label":"Paraguay","kind":"hispanic"},{"id":"PE","label":"Perú","kind":"hispanic"},{"id":"PR","label":"Puerto Rico","kind":"hispanic"},{"id":"DO","label":"República Dominicana","kind":"hispanic"},{"id":"UY","label":"Uruguay","kind":"hispanic"},{"id":"VE","label":"Venezuela","kind":"hispanic"}
+  ],
+  "age_ranges": [
+    {"id":"18_30","label":"18 a 30","min_age":18,"max_age":30},{"id":"31_40","label":"31 a 40","min_age":31,"max_age":40},{"id":"41_50","label":"41 a 50","min_age":41,"max_age":50},{"id":"50_plus","label":"+50","min_age":51,"max_age":null}
+  ],
+  "groups": [
+    {"id":"territory_catalunya","category":"territory","country":"ES","label":"Catalunya Gay","coverage":["Barcelona","Girona","Lleida","Tarragona"],"status":"controlled","enabled":false},
+    {"id":"territory_madrid","category":"territory","country":"ES","label":"Madrid Gay","coverage":["Madrid"],"status":"controlled","enabled":false},
+    {"id":"territory_cyl_sur","category":"territory","country":"ES","label":"Castilla y León SUR Gay","coverage":["Ávila","Salamanca","Segovia","Soria","Zamora"],"status":"controlled","enabled":false},
+    {"id":"territory_burgos","category":"territory","country":"ES","label":"Burgos Gay","coverage":["Burgos"],"status":"controlled","enabled":false},
+    {"id":"territory_valladolid_palencia","category":"territory","country":"ES","label":"Valladolid y Palencia Gay","coverage":["Palencia","Valladolid"],"status":"controlled","enabled":false},
+    {"id":"territory_toledo_talavera","category":"territory","country":"ES","label":"Toledo y Talavera Gay","coverage":["Toledo","Talavera"],"status":"controlled","enabled":false},
+    {"id":"territory_clm_este","category":"territory","country":"ES","label":"Castilla-La Mancha Este Gay","coverage":["Albacete","Ciudad Real","Cuenca","Guadalajara"],"status":"controlled","enabled":false},
+    {"id":"territory_valencia_castellon","category":"territory","country":"ES","label":"Valencia y Castellón Gay","coverage":["Castellón","Valencia"],"status":"controlled","enabled":false},
+    {"id":"territory_alicante_murcia","category":"territory","country":"ES","label":"Alicante y Murcia Gay","coverage":["Alicante","Murcia"],"status":"controlled","enabled":false},
+    {"id":"territory_aragon","category":"territory","country":"ES","label":"Aragón Gay","coverage":["Huesca","Teruel","Zaragoza"],"status":"controlled","enabled":false},
+    {"id":"territory_galicia","category":"territory","country":"ES","label":"Galicia Gay","coverage":["A Coruña","Lugo","Ourense","Pontevedra"],"status":"controlled","enabled":false},
+    {"id":"territory_andalucia_occidental","category":"territory","country":"ES","label":"Andalucía Occidental Gay","coverage":["Cádiz","Córdoba","Huelva","Sevilla"],"status":"controlled","enabled":false},
+    {"id":"territory_canarias","category":"territory","country":"ES","label":"Canarias Gay","coverage":["Canarias"],"status":"controlled","enabled":false},
+    {"id":"territory_baleares","category":"territory","country":"ES","label":"Baleares Gay","coverage":["Baleares"],"status":"controlled","enabled":false},
+    {"id":"territory_asturias_cantabria_leon","category":"territory","country":"ES","label":"Asturias, Cantabria y León Gay","coverage":["Asturias","Cantabria","León"],"status":"controlled","enabled":false},
+    {"id":"territory_pais_vasco_navarra","category":"territory","country":"ES","label":"País Vasco y Navarra Gay","coverage":["Álava","Bizkaia","Gipuzkoa","Navarra","La Rioja"],"status":"controlled","enabled":false},
+    {"id":"territory_extremadura","category":"territory","country":"ES","label":"Extremadura Gay","coverage":["Badajoz","Cáceres"],"status":"controlled","enabled":false},
+    {"id":"feed_burgos","category":"feed","country":"ES","label":"Burgos Gay","coverage":["Burgos"],"status":"controlled","enabled":false},
+    {"id":"feed_valencia","category":"feed","country":"ES","label":"Valencia Gay","coverage":["Valencia"],"status":"controlled","enabled":false},
+    {"id":"feed_leon","category":"feed","country":"ES","label":"León Gay","coverage":["León"],"status":"controlled","enabled":false},
+    {"id":"feed_zamora","category":"feed","country":"ES","label":"Zamora Gay","coverage":["Zamora"],"status":"controlled","enabled":false},
+    {"id":"feed_pontevedra","category":"feed","country":"ES","label":"Pontevedra Gay","coverage":["Pontevedra"],"status":"controlled","enabled":false},
+    {"id":"feed_guadalajara","category":"feed","country":"ES","label":"Guadalajara Gay","coverage":["Guadalajara"],"status":"confirm","enabled":false},
+    {"id":"feed_alicante","category":"feed","country":"ES","label":"Alicante Gay","coverage":["Alicante"],"status":"confirm","enabled":false},
+    {"id":"hispanoamerica","category":"hispanoamerica","label":"Hispanoamérica","status":"confirm","enabled":false},
+    {"id":"age_18_30","category":"age","age_range":"18_30","label":"18 a 30","status":"confirm","enabled":false},
+    {"id":"age_31_40","category":"age","age_range":"31_40","label":"31 a 40","status":"confirm","enabled":false},
+    {"id":"age_41_50","category":"age","age_range":"41_50","label":"41 a 50","status":"confirm","enabled":false},
+    {"id":"age_50_plus","category":"age","age_range":"50_plus","label":"+50","status":"confirm","enabled":false},
+    {"id":"theme_hablar_sin_miedo","category":"theme","label":"Hablar sin miedo","status":"confirm","enabled":false},
+    {"id":"theme_conexiones_reales","category":"theme","label":"Conexiones Reales","status":"confirm","enabled":false},
+    {"id":"theme_videochat","category":"theme","label":"Videochat Gay España","status":"confirm","enabled":false},
+    {"id":"theme_bears","category":"theme","label":"Bears España","status":"confirm","enabled":false},
+    {"id":"theme_relatos","category":"theme","label":"Relatos Gay","status":"confirm","enabled":false},
+    {"id":"theme_retos","category":"theme","label":"Retos Gay","status":"confirm","enabled":false},
+    {"id":"theme_bdsm","category":"theme","label":"BDSM","status":"confirm","enabled":false},
+    {"id":"theme_intergeneracional","category":"theme","label":"Intergeneracional","status":"confirm","enabled":false},
+    {"id":"theme_decus_mensis","category":"theme","label":"Decus Mensis","status":"confirm","enabled":false},
+    {"id":"theme_grupos_amigos","category":"theme","label":"Grupos Amigos","status":"confirm","enabled":false},
+    {"id":"boys_presentacion","category":"boys","label":"BOYS — presentación con foto","workflow":"presentation_photo","status":"confirm","enabled":false}
+  ],
+  "country_group_template": {"category":"country","status":"to_create","enabled":false}
+}

@@ -1,246 +1,278 @@
-# -*- coding: utf-8 -*-
+"""Bot unificado (prototipo): altas, filtro de solicitudes y avisos.
+
+No se ejecuta en producción desde esta rama. Destinos y permisos viven en la
+base de datos; la semilla JSON no contiene enlaces ni IDs reales.
 """
-Bot de enrutamiento por perfil (zona + edad) para Red Gay España.
+from __future__ import annotations
 
-Flujo:
-  /start
-    └─ ¿Usuario ya registrado en BD?
-         SÍ -> repetir el resultado guardado (zona + edad + generales), FIN
-         NO -> mostrar botones de ZONA
-                └─ callback zona -> guardar en user_data (memoria, no BD)
-                                  -> mostrar botones de EDAD
-                                       └─ callback edad -> INSERT en BD (sella el registro)
-                                                         -> enviar resultado completo
-
-Si el usuario abandona a mitad del flujo (eligió zona, no edad) y vuelve con /start,
-se reinicia desde cero: no hay penalización porque el registro NO se considera
-"completado" hasta que se inserta en la base de datos.
-"""
-
-import os
 import logging
+import os
+from datetime import date
+from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    CallbackQueryHandler,
-    ContextTypes,
-)
+from telegram.error import TelegramError
+from telegram.ext import Application, CallbackQueryHandler, ChatJoinRequestHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-import database
-from data import ZONAS, EDADES, GENERALES, BOYS_INFO
+from config import country_by_id, load_config, territory_options
+from database import (close_pool, enabled_destinations, get_destination_by_chat, get_user, init_pool,
+                      is_assigned, log_join_request, log_notification, recipients, save_user,
+                      seed_destinations, set_notice_consent)
+from membership import apply_transition, issue_join_link
+from policy import membership_transition, target_groups
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
-
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-
-# Prefijos para distinguir el tipo de callback_data en el handler genérico de botones
-PREFIJO_ZONA = "zona_"
-PREFIJO_EDAD = "edad_"
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+LOGGER = logging.getLogger(__name__)
+CONFIG: dict[str, Any] = {}
+ADMIN_IDS = {int(value) for value in os.getenv("ADMIN_TELEGRAM_IDS", "").split(",") if value.strip().isdigit()}
+NOTIFICATIONS_ENABLED = os.getenv("NOTIFICATIONS_ENABLED", "false").lower() == "true"
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Helpers de construcción de teclados y mensajes
-# ──────────────────────────────────────────────────────────────────────────
-
-def teclado_zonas() -> InlineKeyboardMarkup:
-    botones = [
-        [InlineKeyboardButton(info["nombre"], callback_data=key)]
-        for key, info in ZONAS.items()
-    ]
-    return InlineKeyboardMarkup(botones)
+def keyboard(rows: list[list[InlineKeyboardButton]], back: str | None = None) -> InlineKeyboardMarkup:
+    if back:
+        rows.append([InlineKeyboardButton("← Volver", callback_data=back)])
+    return InlineKeyboardMarkup(rows)
 
 
-def teclado_edades() -> InlineKeyboardMarkup:
-    botones = [
-        [InlineKeyboardButton(info["nombre"], callback_data=key)]
-        for key, info in EDADES.items()
-    ]
-    return InlineKeyboardMarkup(botones)
+def countries_keyboard() -> InlineKeyboardMarkup:
+    buttons = [InlineKeyboardButton(item["label"], callback_data=f"country:{item['id']}") for item in CONFIG["countries"]]
+    return keyboard([buttons[index:index + 2] for index in range(0, len(buttons), 2)], "start")
 
 
-def construir_mensaje_resultado(zona_key: str, edad_key: str) -> str:
-    """Construye el texto final con los 3 bloques de enlaces."""
-    zona = ZONAS[zona_key]
-    edad = EDADES[edad_key]
-
-    lineas = []
-    lineas.append("✅ *Listo, ya estás dentro.*\n")
-
-    if edad_key not in zona.get("excluir_edades", []):
-        lineas.append(f"📍 *Tu zona* — {zona['nombre']}")
-        lineas.append(f"[Unirme al grupo de mi zona]({zona['enlace']})\n")
-
-    lineas.append(f"🎂 *Tu edad* — {edad['nombre']}")
-    lineas.append(f"[Unirme al grupo de mi edad]({edad['enlace']})\n")
-
-    lineas.append("🔥 *Además, estos están abiertos para todos:*")
-    for grupo in GENERALES:
-        if edad_key in grupo.get("excluir_edades", []):
-            continue
-        lineas.append(f"• [{grupo['nombre']}]({grupo['enlace']})")
-    lineas.append("")
-
-    if edad_key not in BOYS_INFO.get("excluir_edades", []):
-        lineas.append(BOYS_INFO["texto"])
-
-    return "\n".join(lineas)
+def territories_keyboard(page: int = 0) -> InlineKeyboardMarkup:
+    choices = territory_options(CONFIG)
+    per_page = 6
+    chunk = choices[page * per_page:(page + 1) * per_page]
+    rows = [[InlineKeyboardButton(item["label"], callback_data=f"province:{item['id']}")] for item in chunk]
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton("‹ Anterior", callback_data=f"province_page:{page - 1}"))
+    if (page + 1) * per_page < len(choices):
+        nav.append(InlineKeyboardButton("Siguiente ›", callback_data=f"province_page:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    return keyboard(rows, "start")
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Handlers
-# ──────────────────────────────────────────────────────────────────────────
+async def _reply(update: Update, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True)
+    else:
+        await update.effective_message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True)
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    telegram_id = update.effective_user.id
 
-    registro = await database.obtener_registro(telegram_id)
-
-    if registro is not None:
-        # Ya registrado: repetir el resultado original, sin opción a cambiar.
-        zona_key = registro["zona"]
-        edad_key = registro["rango_edad"]
-        texto = (
-            "ℹ️ Ya hiciste tu registro antes, no puedes cambiar zona ni edad.\n\n"
-        ) + construir_mensaje_resultado(zona_key, edad_key)
-        await update.message.reply_text(
-            texto, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True
-        )
-        return
-
-    # Usuario nuevo: empezar flujo desde cero.
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.callback_query:
+        await update.callback_query.answer()
     context.user_data.clear()
-    texto = (
-        "👋 ¡Bienvenido/a a *Red Gay España*!\n\n"
-        "Para llevarte a tus grupos, dime cuál es la *capital de tu provincia*.\n\n"
-        "Elige tu zona abajo. ¿Vives fuera de España? Elige *Hispanoamérica*."
-    )
-    await update.message.reply_text(
-        texto, parse_mode=ParseMode.MARKDOWN, reply_markup=teclado_zonas()
-    )
+    await _reply(update, "🌈 *Red Gay España*\n\nElige tu país.", countries_keyboard())
 
 
-async def callback_zona(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def choose_country(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
-
-    zona_key = query.data
-    if zona_key not in ZONAS:
-        await query.edit_message_text("⚠️ Zona no válida. Por favor usa /start de nuevo.")
+    country_id = query.data.split(":", 1)[1]
+    if not country_by_id(CONFIG, country_id):
+        await start(update, context)
         return
-
-    # Si el usuario ya se registró entretanto (doble clic, mensaje viejo reabierto, etc.)
-    telegram_id = update.effective_user.id
-    registro = await database.obtener_registro(telegram_id)
-    if registro is not None:
-        texto = (
-            "ℹ️ Ya hiciste tu registro antes.\n\n"
-            + construir_mensaje_resultado(registro["zona"], registro["rango_edad"])
-        )
-        await query.edit_message_text(
-            texto, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True
-        )
-        return
-
-    context.user_data["zona_key"] = zona_key
-    zona_nombre = ZONAS[zona_key]["nombre"]
-
-    texto = (
-        f"📍 Zona: *{zona_nombre}*\n\n"
-        "Ahora dime tu rango de edad:"
-    )
-    await query.edit_message_text(
-        texto, parse_mode=ParseMode.MARKDOWN, reply_markup=teclado_edades()
-    )
+    context.user_data["country"] = country_id
+    context.user_data.pop("province", None)
+    await _reply(update, "🎂 Escribe solo tu año de nacimiento.\nEjemplo: 1994", keyboard([], "start"))
 
 
-async def callback_edad(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def choose_province_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    page = int(query.data.rsplit(":", 1)[1])
+    await _reply(update, "📍 Elige tu zona.", territories_keyboard(page))
 
-    edad_key = query.data
-    if edad_key not in EDADES:
-        await query.edit_message_text("⚠️ Opción no válida. Por favor usa /start de nuevo.")
+
+async def choose_province(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    territory_id = query.data.split(":", 1)[1]
+    if not any(item["id"] == territory_id for item in territory_options(CONFIG)):
+        await start(update, context)
         return
+    context.user_data["province"] = territory_id
+    await complete(update, context)
 
-    zona_key = context.user_data.get("zona_key")
-    if zona_key is None:
-        # El usuario llegó aquí sin haber pasado por la selección de zona
-        # (ej. mensaje antiguo, o reinicio del proceso perdió el estado en memoria).
-        await query.edit_message_text(
-            "⚠️ Parece que tu sesión expiró o el bot se reinició. "
-            "Por favor, vuelve a empezar con /start."
-        )
+
+async def _ask_adult_confirmation(update: Update) -> None:
+    await _reply(update, "Este año cumples 18. ¿Ya los has cumplido?", keyboard([
+        [InlineKeyboardButton("Sí, ya los cumplí", callback_data="adult18:yes")],
+        [InlineKeyboardButton("No todavía", callback_data="adult18:no")],
+    ], "start"))
+
+
+async def year_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if "country" not in context.user_data:
         return
-
-    telegram_id = update.effective_user.id
-    username = update.effective_user.username
-
-    insertado = await database.crear_registro(telegram_id, username, zona_key, edad_key)
-
-    if not insertado:
-        # Carrera: alguien completó el registro justo antes (muy raro, pero posible).
-        registro = await database.obtener_registro(telegram_id)
-        texto = (
-            "ℹ️ Ya hiciste tu registro antes.\n\n"
-            + construir_mensaje_resultado(registro["zona"], registro["rango_edad"])
-        )
-        await query.edit_message_text(
-            texto, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True
-        )
+    try:
+        birth_year = int((update.effective_message.text or "").strip())
+        if birth_year < 1900 or birth_year > date.today().year:
+            raise ValueError
+    except ValueError:
+        await update.effective_message.reply_text("Escribe un año válido de cuatro cifras.")
         return
+    context.user_data["birth_year"] = birth_year
+    nominal_age = date.today().year - birth_year
+    if nominal_age < 18:
+        await block_minor(update, context)
+        return
+    if nominal_age == 18:
+        await _ask_adult_confirmation(update)
+        return
+    await after_age_verified(update, context)
 
+
+async def adult18(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    if query.data.endswith(":no"):
+        await block_minor(update, context)
+        return
+    await after_age_verified(update, context)
+
+
+async def block_minor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    await save_user(user.id, user.username, context.user_data.get("country"), None, context.user_data.get("birth_year"), None, [], "minor_blocked")
     context.user_data.clear()
-    texto = construir_mensaje_resultado(zona_key, edad_key)
-    await query.edit_message_text(
-        texto, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True
-    )
+    await _reply(update, "No podemos ofrecer accesos a menores de edad.")
 
 
-async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Comando de utilidad para Héctor: cuántos usuarios se han registrado."""
-    total = await database.contar_usuarios()
-    await update.message.reply_text(f"📊 Usuarios registrados: {total}")
+async def after_age_verified(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data["country"] == "ES":
+        await _reply(update, "📍 Elige tu zona.", territories_keyboard())
+    else:
+        await complete(update, context)
 
 
-async def post_init(application: Application) -> None:
-    await database.init_pool()
-    logger.info("Bot listo. Pool de base de datos inicializado.")
+def _record_to_dict(record: Any) -> dict[str, Any]:
+    return dict(record)
 
 
-async def post_shutdown(application: Application) -> None:
-    await database.close_pool()
+async def complete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    country, birth_year = context.user_data.get("country"), context.user_data.get("birth_year")
+    province = context.user_data.get("province")
+    if not country or not birth_year:
+        await start(update, context)
+        return
+    available = [_record_to_dict(row) for row in await enabled_destinations()]
+    selected_range, destinations = target_groups(CONFIG, country, province, birth_year, available)
+    target_ids = [item["id"] for item in destinations]
+    previous = await get_user(user.id)
+    previous_ids = list(previous["assigned_groups"]) if previous else []
+    # La política de transición necesita solo categoría e id de los destinos, incluidos los previos.
+    action_config = {**CONFIG, "groups": CONFIG["groups"] + available}
+    transitions = membership_transition(previous_ids, target_ids, action_config)
+    destination_by_id = {item["id"]: item for item in available}
+    operations = await apply_transition(context.bot, user.id, transitions, destination_by_id)
+    await save_user(user.id, user.username, country, province, birth_year, selected_range["id"], target_ids)
+
+    lines = [f"✅ Perfil guardado. Rango: *{selected_range['label']}*."]
+    if not destinations:
+        lines.append("No hay destinos verificados disponibles para este perfil todavía.")
+    else:
+        lines.append("Solicita acceso a tus grupos:")
+        for destination in destinations:
+            try:
+                link = await issue_join_link(context.bot, destination, user.id)
+            except TelegramError as error:
+                LOGGER.warning("No se pudo crear enlace para %s: %s", destination["id"], error.__class__.__name__)
+                link = None
+            suffix = " — presentación con foto" if destination.get("workflow") == "presentation_photo" else ""
+            lines.append(f"• [{destination['label']}]({link}){suffix}" if link else f"• {destination['label']} — filtro pendiente de activar")
+    if operations and "safety" not in operations:
+        lines.append("Cambios: " + "; ".join(operations.values()))
+    controls = [[InlineKeyboardButton("Cambiar provincia", callback_data="change_province")], [InlineKeyboardButton("Inicio", callback_data="start")]]
+    await _reply(update, "\n".join(lines), InlineKeyboardMarkup(controls))
+    context.user_data.clear()
+
+
+async def change_province(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    record = await get_user(query.from_user.id)
+    if not record or record["country_code"] != "ES":
+        await start(update, context)
+        return
+    context.user_data.update({"country": "ES", "birth_year": record["birth_year"]})
+    await _reply(update, "📍 Elige tu nueva zona.", territories_keyboard())
+
+
+async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    request = update.chat_join_request
+    destination = await get_destination_by_chat(request.chat.id)
+    destination_id = destination["id"] if destination else None
+    allowed = bool(destination and destination["enabled"] and destination["status"] == "controlled" and await is_assigned(request.from_user.id, destination_id))
+    if allowed:
+        await request.approve()
+        await log_join_request(request.from_user.id, request.chat.id, destination_id, "approved", "assigned_destination")
+    else:
+        await request.decline()
+        await log_join_request(request.from_user.id, request.chat.id, destination_id, "rejected", "not_assigned_or_unverified")
+
+
+async def stop_notices(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await set_notice_consent(update.effective_user.id, False)
+    await update.effective_message.reply_text("Avisos desactivados. Puedes volver a iniciarlos con /start.")
+
+
+async def notice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if not NOTIFICATIONS_ENABLED:
+        await update.effective_message.reply_text("Avisos desactivados en este servicio de prueba.")
+        return
+    if len(context.args) < 2:
+        await update.effective_message.reply_text("Uso: /aviso <tipo> <texto>")
+        return
+    event_type, message = context.args[0], " ".join(context.args[1:])
+    sent = failed = 0
+    for telegram_id in await recipients():
+        try:
+            await context.bot.send_message(telegram_id, message)
+            await log_notification(telegram_id, event_type, {"message": message}, "sent")
+            sent += 1
+        except TelegramError as error:
+            LOGGER.info("Aviso no entregado: %s", error.__class__.__name__)
+            await log_notification(telegram_id, event_type, {"message": message}, "failed")
+            failed += 1
+    await update.effective_message.reply_text(f"Aviso registrado: {sent} enviados; {failed} no entregados.")
+
+
+async def on_startup(application: Application) -> None:
+    await init_pool()
+    await seed_destinations(CONFIG["groups"])
+
+
+async def on_shutdown(application: Application) -> None:
+    await close_pool()
 
 
 def main() -> None:
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN no está definido en las variables de entorno.")
-
-    application = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
-    )
-
-    application.add_handler(CommandHandler("start", cmd_start))
-    application.add_handler(CommandHandler("status", cmd_status))
-    application.add_handler(
-        CallbackQueryHandler(callback_zona, pattern=f"^{PREFIJO_ZONA}")
-    )
-    application.add_handler(
-        CallbackQueryHandler(callback_edad, pattern=f"^{PREFIJO_EDAD}")
-    )
-
-    logger.info("Iniciando polling...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    global CONFIG
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        raise RuntimeError("BOT_TOKEN no está definida")
+    CONFIG = load_config()
+    app = Application.builder().token(token).post_init(on_startup).post_shutdown(on_shutdown).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("stop", stop_notices))
+    app.add_handler(CommandHandler("aviso", notice))
+    app.add_handler(CallbackQueryHandler(start, pattern="^start$"))
+    app.add_handler(CallbackQueryHandler(choose_country, pattern="^country:"))
+    app.add_handler(CallbackQueryHandler(adult18, pattern="^adult18:"))
+    app.add_handler(CallbackQueryHandler(choose_province_page, pattern="^province_page:"))
+    app.add_handler(CallbackQueryHandler(change_province, pattern="^change_province$"))
+    app.add_handler(CallbackQueryHandler(choose_province, pattern="^province:"))
+    app.add_handler(ChatJoinRequestHandler(join_request))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, year_message))
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
