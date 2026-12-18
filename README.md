@@ -24,12 +24,12 @@ Si falta alguno, el bot no lo ofrece y el informe debe marcarlo como **sin filtr
 
 ## Datos
 
-PostgreSQL crea/usa `usuarios`, `destinos`, `solicitudes_union` y `envios_avisos`. `usuarios` guarda el ID de Telegram, país, territorio, año, rango, grupos asignados, estado, consentimiento de avisos y alta. La conexión admite `DATABASE_URL` o el nombre histórico de Railway `URL_DE_LA_BASE_DE_DATOS`; no crea un servicio de pago.
+PostgreSQL crea/usa `usuarios`, `destinos`, `solicitudes_union` y `envios_avisos`. `usuarios` guarda el ID de Telegram, país, territorio, año, rango, grupos asignados, estado, consentimiento de avisos y alta. La conexión admite `DATABASE_URL` o el nombre histórico de Railway `URL_DE_LA_BASE_DE_DATOS`; no crea un servicio de pago. Solo en el servicio aislado de pruebas se permite `TEST_SQLITE_PATH=/tmp/red-gay-test.sqlite3`: es efímera, no contiene datos reales y se descarta al redeploy; no sirve para producción.
 
 ## Despliegue de prueba
 
 1. Crea un servicio aislado desde `codex/provincias-rebuild-prototype-20261218`, con un bot de pruebas distinto y una base/esquema de pruebas. No conectes el token de producción.
-2. Variables: `BOT_TOKEN`, una de `DATABASE_URL` o `URL_DE_LA_BASE_DE_DATOS`, `GROUPS_CONFIG_PATH=groups_config.json`, `ADMIN_TELEGRAM_IDS`, `MEMBERSHIP_ACTIONS_ENABLED=false`, `NOTIFICATIONS_ENABLED=false`.
+2. Variables: `BOT_TOKEN`, y una de `DATABASE_URL`/`URL_DE_LA_BASE_DE_DATOS` o (solo para esta prueba aislada) `TEST_SQLITE_PATH=/tmp/red-gay-test.sqlite3`, `GROUPS_CONFIG_PATH=groups_config.json`, `ADMIN_TELEGRAM_IDS`, `MEMBERSHIP_ACTIONS_ENABLED=false`, `NOTIFICATIONS_ENABLED=false`.
 3. Usa grupos/cuentas de prueba para alta España, alta hispana, menor, cohorte 18, cambio territorial, cambio de edad y aprobación/rechazo de solicitud.
 4. Solo después de que cada destino tenga permiso confirmado, activa las operaciones de membresía en el servicio de prueba. Producción requiere autorización explícita y una revisión separada.
 
