@@ -26,7 +26,7 @@ for noisy in ("httpx", "httpcore", "telegram"):
 LOGGER = logging.getLogger(__name__)
 CONFIG: dict[str, Any] = {}
 ADMIN_IDS = {int(value) for value in os.getenv("ADMIN_TELEGRAM_IDS", "").split(",") if value.strip().isdigit()}
-NOTIFICATIONS_ENABLED = os.getenv("NOTIFICATIONS_ENABLED", "false").lower() == "true"
+NOTIFICATIONS_ENABLED = False
 
 
 def keyboard(rows: list[list[InlineKeyboardButton]], back: str | None = None) -> InlineKeyboardMarkup:
@@ -63,11 +63,141 @@ async def _reply(update: Update, text: str, markup: InlineKeyboardMarkup | None 
         await update.effective_message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True)
 
 
+
+def catalog():
+    """Only registered age groups and controlled Spanish territories."""
+    import re
+    links = json.loads(os.getenv("RGE_GROUP_LINKS", "{}"))
+    chats = json.loads(os.getenv("RGE_GROUP_CHATS", "{}"))
+    result = {}
+    for g in CONFIG["groups"]:
+        key = g["id"]
+        if not (g["category"] == "age" or
+                (g["category"] == "territory" and g["status"] == "controlled")):
+            continue
+        url = links.get(key, "")
+        if not re.fullmatch(r"https://t\.me/\+[\w-]{12,64}", url, re.ASCII):
+            continue
+        chat = chats.get(key)
+        if chat is not None and (type(chat) is not int or chat >= 0):
+            raise ValueError("ID de grupo no válido")
+        if any(x["url"] == url or (chat and x["chat_id"] == chat) for x in result.values()):
+            raise ValueError("Destino duplicado")
+        row = dict(g, enabled=True, status="controlled", url=url, chat_id=chat)
+        if key == "territory_andalucia_occidental":
+            row["label"] = "Andalucía, Ceuta y Melilla"
+        result[key] = row
+    return result
+
+
+async def my_id(update, context):
+    await update.effective_message.reply_text(f"Tu ID de Telegram es {update.effective_user.id}.")
+
+
+def adult_profile(row):
+    return bool(row and row["estado"] == "active" and row["birth_year"]
+                and date.today().year - row["birth_year"] >= 18)
+
+
+def menu_for(groups, admin=False, spain=False):
+    rows = [[InlineKeyboardButton(g["label"], url=g["url"])] for g in groups]
+    if spain and not admin:
+        rows.append([InlineKeyboardButton("Elegir o cambiar provincia", callback_data="change_province")])
+    rows.append([InlineKeyboardButton("Inicio", callback_data="start")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def directory(update, context):
+    uid = update.effective_user.id
+    if uid not in ADMIN_IDS or not adult_profile(await get_user(uid)):
+        await _reply(update, "Acceso reservado a administradores verificados. Usa /start para identificarte.")
+        return
+    await _reply(update, "Administración · Grupos de edad y territoriales", menu_for(catalog().values(), True))
+
+
+async def retire_previous(api, uid, old, new, registry):
+    if uid in ADMIN_IDS:
+        return True
+    changes = membership_transition(old, new, CONFIG)
+    for action in ("age_ban", "province_kick_unban"):
+        for key in changes[action]:
+            group = registry.get(key)
+            if not group or not group["chat_id"]:
+                LOGGER.warning("Cambio pendiente en %s por falta de ID", key)
+                return False
+            chat = group["chat_id"]
+            try:
+                me = await api.get_chat_member(chat, api.id)
+                if not getattr(me, "can_restrict_members", False):
+                    return False
+                current = await api.get_chat_member(chat, uid)
+                if current.status in {"administrator", "creator"}:
+                    return False
+                if action == "age_ban":
+                    if current.status != "kicked" and not await api.ban_chat_member(chat, uid):
+                        return False
+                elif current.status not in {"left", "kicked"}:
+                    # Telegram unbanChatMember without only_if_banned removes a
+                    # current participant and leaves them free to return.
+                    if not await api.unban_chat_member(chat, uid, only_if_banned=False):
+                        return False
+            except TelegramError:
+                LOGGER.warning("Telegram no confirmó el cambio en %s", key)
+                return False
+    return True
+
+
+async def registered_profile(update, context, registry, *, age_step=False):
+    user, data = update.effective_user, context.user_data
+    uid, country, year = user.id, data["country"], data["birth_year"]
+    if not data.get("verified") or date.today().year - year < 18:
+        return
+    previous = await get_user(uid)
+    old = list(previous["assigned_groups"]) if previous else []
+    if uid in ADMIN_IDS:
+        # Keep prior ordinary memberships separate from admin entitlements.
+        await save_user(uid, user.username, country, None, year, None, old)
+        data.clear()
+        await directory(update, context)
+        return
+    province = data.get("province")
+    if age_step and country == "ES" and previous and previous["country_code"] == "ES":
+        province = previous["province"]
+    band, groups = target_groups(CONFIG, country, province, year, list(registry.values()))
+    ids = [g["id"] for g in groups]
+    if not any(g["category"] == "age" for g in groups) or (province and not any(g["category"] == "territory" for g in groups)):
+        await _reply(update, "Destino pendiente de verificación. Conservamos tu asignación anterior.")
+        return
+    if not await retire_previous(context.bot, uid, old, ids, registry):
+        data.clear()
+        await _reply(update, "Cambio pendiente de permisos en el grupo anterior. No se ha concedido otro acceso. Vuelve a intentarlo con /start.")
+        return
+    await save_user(uid, user.username, country, province, year, band["id"], ids)
+    data.clear()
+    await _reply(update, f"Tu rango es *{band['label']}*. Elige tu grupo.", menu_for(groups, spain=country == "ES"))
+
+
+async def preview(update, context):
+    """Private admin-only dry run. Never write profiles or change memberships."""
+    uid = update.effective_user.id
+    if uid not in ADMIN_IDS or not adult_profile(await get_user(uid)):
+        return
+    if len(context.args) != 1 or not context.args[0].isascii() or not context.args[0].isdigit() or len(context.args[0]) != 4:
+        await _reply(update, "Usa /prueba seguido del año de nacimiento.")
+        return
+    year = int(context.args[0])
+    if not 1900 <= year < date.today().year - 18:
+        await _reply(update, "Prueba sin enlace. Mayoría de edad sin confirmar.")
+        return
+    band, groups = target_groups(CONFIG, "ES", None, year, list(catalog().values()))
+    await _reply(update, f"Prueba de usuario · España · {band['label']}", menu_for(groups))
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.callback_query:
         await update.callback_query.answer()
     context.user_data.clear()
-    await _reply(update, "🌈 *Red Gay España*\n\nElige tu país.", countries_keyboard())
+    await _reply(update, "🌈 *Red Gay España*\n\nElige tu país. Para consultar tu ID escribe /miid.", countries_keyboard())
 
 
 async def choose_country(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -143,13 +273,19 @@ async def adult18(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def block_minor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    await save_user(user.id, user.username, context.user_data.get("country"), None, context.user_data.get("birth_year"), None, [], "minor_blocked")
+    previous = await get_user(user.id)
+    old = list(previous["assigned_groups"]) if previous else []
+    await save_user(user.id, user.username, previous["country_code"] if previous else context.user_data.get("country"),
+                    previous["province"] if previous else None, context.user_data.get("birth_year"), None, old, "minor_blocked")
     context.user_data.clear()
     await _reply(update, "No podemos ofrecer accesos a menores de edad.")
 
 
 async def after_age_verified(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["verified"] = True
+    if catalog() or update.effective_user.id in ADMIN_IDS:
+        await registered_profile(update, context, catalog(), age_step=True)
+        return
     if context.user_data["country"] == "ES":
         await _reply(update, "📍 Elige tu zona.", territories_keyboard())
     else:
@@ -169,6 +305,9 @@ async def complete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     province = context.user_data.get("province")
     if not country or not birth_year or not context.user_data.get("verified"):
         await start(update, context)
+        return
+    if catalog() or user.id in ADMIN_IDS:
+        await registered_profile(update, context, catalog())
         return
     available = [_record_to_dict(row) for row in await enabled_destinations()]
     selected_range, destinations = target_groups(CONFIG, country, province, birth_year, available)
@@ -205,6 +344,9 @@ async def complete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def change_province(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    if query.from_user.id in ADMIN_IDS:
+        await directory(update, context)
+        return
     record = await get_user(query.from_user.id)
     if not record or record["estado"] != "active" or record["country_code"] != "ES":
         await start(update, context)
@@ -222,7 +364,9 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     eligible = {row["id"] for row in await enabled_destinations()}
     destination_id = destination["id"] if destination else None
-    allowed = bool(destination_id in eligible and destination["enabled"] and destination["status"] == "controlled" and await is_assigned(request.from_user.id, destination_id))
+    privileged = (request.from_user.id in ADMIN_IDS and destination_id in catalog()
+                  and adult_profile(await get_user(request.from_user.id)))
+    allowed = bool(destination_id in eligible and destination["enabled"] and destination["status"] == "controlled" and (privileged or await is_assigned(request.from_user.id, destination_id)))
     if allowed:
         await request.approve()
         await log_join_request(request.from_user.id, request.chat.id, destination_id, "approved", "assigned_destination")
@@ -279,8 +423,16 @@ def main() -> None:
     if os.getenv("RAILWAY_ENVIRONMENT_ID") and (not mount or not Path(os.getenv("RGE_SQLITE_PATH", "")).resolve().is_relative_to(Path(mount).resolve()) or os.getenv("RGE_DATABASE_URL")):
         raise RuntimeError("Configura el volumen exclusivo para RGE")
     CONFIG = load_config()
+    for zone in territory_options(CONFIG):
+        if zone["id"] == "territory_andalucia_occidental":
+            zone["coverage"] = ["Almería", "Cádiz", "Córdoba", "Granada", "Huelva", "Jaén",
+                                "Málaga", "Sevilla", "Ceuta", "Melilla"]
+    catalog()
     app = Application.builder().token(token).post_init(on_startup).post_shutdown(on_shutdown).build()
     app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("miid", my_id, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("enlaces", directory, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("prueba", preview, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("stop", stop_notices, filters=filters.ChatType.PRIVATE))
     # La difusión permanece desconectada.
     app.add_handler(CallbackQueryHandler(start, pattern="^start$"))
