@@ -8,3 +8,7 @@ __pycache__/
 venv/
 groups_config.local.json
 test-results/
+
+*.sqlite*
+*.db
+*.db-*

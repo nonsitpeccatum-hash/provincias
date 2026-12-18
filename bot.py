@@ -1,11 +1,9 @@
-"""Bot unificado (prototipo): altas, filtro de solicitudes y avisos.
-
-No se ejecuta en producción desde esta rama. Destinos y permisos viven en la
-base de datos; la semilla JSON no contiene enlaces ni IDs reales.
-"""
+"""Red Gay España. Servicio independiente."""
 from __future__ import annotations
 
 import logging
+import json
+from pathlib import Path
 import os
 from datetime import date
 from typing import Any
@@ -19,10 +17,12 @@ from config import country_by_id, load_config, territory_options
 from database import (close_pool, enabled_destinations, get_destination_by_chat, get_user, init_pool,
                       is_assigned, log_join_request, log_notification, recipients, save_user,
                       seed_destinations, set_notice_consent)
-from membership import apply_transition, issue_join_link
+from membership import actions_enabled, apply_transition, issue_join_link
 from policy import membership_transition, target_groups
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+for noisy in ("httpx", "httpcore", "telegram"):
+    logging.getLogger(noisy).setLevel(logging.CRITICAL)
 LOGGER = logging.getLogger(__name__)
 CONFIG: dict[str, Any] = {}
 ADMIN_IDS = {int(value) for value in os.getenv("ADMIN_TELEGRAM_IDS", "").split(",") if value.strip().isdigit()}
@@ -41,7 +41,8 @@ def countries_keyboard() -> InlineKeyboardMarkup:
 
 
 def territories_keyboard(page: int = 0) -> InlineKeyboardMarkup:
-    choices = territory_options(CONFIG)
+    names = sorted({p for zone in territory_options(CONFIG) for p in zone["coverage"]})
+    choices = [{"id": name, "label": name} for name in names]
     per_page = 6
     chunk = choices[page * per_page:(page + 1) * per_page]
     rows = [[InlineKeyboardButton(item["label"], callback_data=f"province:{item['id']}")] for item in chunk]
@@ -76,6 +77,7 @@ async def choose_country(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not country_by_id(CONFIG, country_id):
         await start(update, context)
         return
+    context.user_data.clear()
     context.user_data["country"] = country_id
     context.user_data.pop("province", None)
     await _reply(update, "🎂 Escribe solo tu año de nacimiento.\nEjemplo: 1994", keyboard([], "start"))
@@ -92,7 +94,7 @@ async def choose_province(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     query = update.callback_query
     await query.answer()
     territory_id = query.data.split(":", 1)[1]
-    if not any(item["id"] == territory_id for item in territory_options(CONFIG)):
+    if not context.user_data.get("verified") or not any(territory_id in item["coverage"] for item in territory_options(CONFIG)):
         await start(update, context)
         return
     context.user_data["province"] = territory_id
@@ -116,6 +118,7 @@ async def year_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except ValueError:
         await update.effective_message.reply_text("Escribe un año válido de cuatro cifras.")
         return
+    context.user_data.pop("verified", None)
     context.user_data["birth_year"] = birth_year
     nominal_age = date.today().year - birth_year
     if nominal_age < 18:
@@ -130,6 +133,8 @@ async def year_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def adult18(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    if context.user_data.get("birth_year") != date.today().year - 18:
+        return
     if query.data.endswith(":no"):
         await block_minor(update, context)
         return
@@ -144,6 +149,7 @@ async def block_minor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 async def after_age_verified(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data["verified"] = True
     if context.user_data["country"] == "ES":
         await _reply(update, "📍 Elige tu zona.", territories_keyboard())
     else:
@@ -151,14 +157,17 @@ async def after_age_verified(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 def _record_to_dict(record: Any) -> dict[str, Any]:
-    return dict(record)
+    row = dict(record)
+    if isinstance(row.get("coverage"), str):
+        row["coverage"] = json.loads(row["coverage"])
+    return row
 
 
 async def complete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     country, birth_year = context.user_data.get("country"), context.user_data.get("birth_year")
     province = context.user_data.get("province")
-    if not country or not birth_year:
+    if not country or not birth_year or not context.user_data.get("verified"):
         await start(update, context)
         return
     available = [_record_to_dict(row) for row in await enabled_destinations()]
@@ -197,18 +206,23 @@ async def change_province(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     query = update.callback_query
     await query.answer()
     record = await get_user(query.from_user.id)
-    if not record or record["country_code"] != "ES":
+    if not record or record["estado"] != "active" or record["country_code"] != "ES":
         await start(update, context)
         return
-    context.user_data.update({"country": "ES", "birth_year": record["birth_year"]})
+    context.user_data.update({"verified": True, "country": "ES", "birth_year": record["birth_year"]})
     await _reply(update, "📍 Elige tu nueva zona.", territories_keyboard())
 
 
 async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     request = update.chat_join_request
+    if not actions_enabled():
+        return
     destination = await get_destination_by_chat(request.chat.id)
+    if not destination:
+        return
+    eligible = {row["id"] for row in await enabled_destinations()}
     destination_id = destination["id"] if destination else None
-    allowed = bool(destination and destination["enabled"] and destination["status"] == "controlled" and await is_assigned(request.from_user.id, destination_id))
+    allowed = bool(destination_id in eligible and destination["enabled"] and destination["status"] == "controlled" and await is_assigned(request.from_user.id, destination_id))
     if allowed:
         await request.approve()
         await log_join_request(request.from_user.id, request.chat.id, destination_id, "approved", "assigned_destination")
@@ -219,7 +233,7 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def stop_notices(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await set_notice_consent(update.effective_user.id, False)
-    await update.effective_message.reply_text("Avisos desactivados. Puedes volver a iniciarlos con /start.")
+    await update.effective_message.reply_text("Avisos desactivados. ")
 
 
 async def notice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -246,6 +260,8 @@ async def notice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_startup(application: Application) -> None:
+    if application.bot.username.lower() not in {"redgaybot", "redgayespanabot"}:
+        raise RuntimeError("Identidad del bot no autorizada")
     await init_pool()
     await seed_destinations(CONFIG["groups"])
 
@@ -259,11 +275,14 @@ def main() -> None:
     token = os.getenv("BOT_TOKEN")
     if not token:
         raise RuntimeError("BOT_TOKEN no está definida")
+    mount = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+    if os.getenv("RAILWAY_ENVIRONMENT_ID") and (not mount or not Path(os.getenv("RGE_SQLITE_PATH", "")).resolve().is_relative_to(Path(mount).resolve()) or os.getenv("RGE_DATABASE_URL")):
+        raise RuntimeError("Configura el volumen exclusivo para RGE")
     CONFIG = load_config()
     app = Application.builder().token(token).post_init(on_startup).post_shutdown(on_shutdown).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("stop", stop_notices))
-    app.add_handler(CommandHandler("aviso", notice))
+    app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("stop", stop_notices, filters=filters.ChatType.PRIVATE))
+    # La difusión permanece desconectada.
     app.add_handler(CallbackQueryHandler(start, pattern="^start$"))
     app.add_handler(CallbackQueryHandler(choose_country, pattern="^country:"))
     app.add_handler(CallbackQueryHandler(adult18, pattern="^adult18:"))
@@ -271,8 +290,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(change_province, pattern="^change_province$"))
     app.add_handler(CallbackQueryHandler(choose_province, pattern="^province:"))
     app.add_handler(ChatJoinRequestHandler(join_request))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, year_message))
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, year_message))
+    app.run_polling(allowed_updates=["message", "callback_query", "chat_join_request"])
 
 
 if __name__ == "__main__":

@@ -43,6 +43,10 @@ async def apply_transition(bot: Bot, user_id: int, transition: dict[str, list[st
             if not getattr(member, "can_restrict_members", False):
                 result[destination_id] = "Pendiente: Telegram no confirma permiso de expulsar"
                 continue
+            current = await bot.get_chat_member(target["chat_id"], user_id)
+            if current.status in {"kicked", "administrator", "creator"}:
+                result[destination_id] = "Estado previo protegido"
+                continue
             await bot.ban_chat_member(target["chat_id"], user_id)
             if action == "province_kick_unban":
                 await bot.unban_chat_member(target["chat_id"], user_id, only_if_banned=True)

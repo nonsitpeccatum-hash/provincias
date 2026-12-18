@@ -49,5 +49,5 @@ def membership_transition(previous_ids: list[str], new_ids: list[str], config: d
     for group_id in sorted(previous - current):
         category = by_id.get(group_id, {}).get("category")
         if category == "age": actions["age_ban"].append(group_id)
-        elif category in {"territory", "country", "hispanoamerica"}: actions["province_kick_unban"].append(group_id)
+        elif category in {"territory", "feed", "country", "hispanoamerica"}: actions["province_kick_unban"].append(group_id)
     return actions

@@ -1,9 +1,4 @@
-"""Persistencia de perfiles, destinos, solicitudes y avisos.
-
-PostgreSQL es el almacén operativo. ``TEST_SQLITE_PATH`` habilita únicamente
-una base SQLite efímera para el servicio aislado de pruebas, sin acceder a la
-base ni a los datos de producción.
-"""
+"""Store dedicated to Red Gay España. Never inherit another service database."""
 from __future__ import annotations
 
 import json
@@ -14,8 +9,8 @@ from typing import Any, Iterable
 import aiosqlite
 import asyncpg
 
-DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("URL_DE_LA_BASE_DE_DATOS")
-TEST_SQLITE_PATH = os.getenv("TEST_SQLITE_PATH")
+DATABASE_URL = os.getenv("RGE_DATABASE_URL")
+TEST_SQLITE_PATH = os.getenv("RGE_SQLITE_PATH") or os.getenv("TEST_SQLITE_PATH")
 _pool: asyncpg.Pool | None = None
 _sqlite: aiosqlite.Connection | None = None
 
@@ -34,7 +29,7 @@ async def init_pool() -> None:
                 CREATE TABLE IF NOT EXISTS usuarios (
                     telegram_id BIGINT PRIMARY KEY, username TEXT, country_code TEXT, province TEXT,
                     birth_year SMALLINT, age_range TEXT, assigned_groups JSONB NOT NULL DEFAULT '[]'::jsonb,
-                    estado TEXT NOT NULL DEFAULT 'active', acepta_avisos BOOLEAN NOT NULL DEFAULT TRUE,
+                    estado TEXT NOT NULL DEFAULT 'active', acepta_avisos BOOLEAN NOT NULL DEFAULT FALSE,
                     fecha_alta TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
                 CREATE TABLE IF NOT EXISTS destinos (
@@ -58,7 +53,7 @@ async def init_pool() -> None:
             """)
         return
     if not _sqlite_mode():
-        raise RuntimeError("Define DATABASE_URL/URL_DE_LA_BASE_DE_DATOS o TEST_SQLITE_PATH solo en pruebas")
+        raise RuntimeError("Define RGE_SQLITE_PATH en un volumen propio")
     sqlite_path = Path(TEST_SQLITE_PATH).expanduser()
     sqlite_path.parent.mkdir(parents=True, exist_ok=True)
     _sqlite = await aiosqlite.connect(sqlite_path)
@@ -67,7 +62,7 @@ async def init_pool() -> None:
         CREATE TABLE IF NOT EXISTS usuarios (
             telegram_id INTEGER PRIMARY KEY, username TEXT, country_code TEXT, province TEXT,
             birth_year INTEGER, age_range TEXT, assigned_groups TEXT NOT NULL DEFAULT '[]',
-            estado TEXT NOT NULL DEFAULT 'active', acepta_avisos INTEGER NOT NULL DEFAULT 1,
+            estado TEXT NOT NULL DEFAULT 'active', acepta_avisos INTEGER NOT NULL DEFAULT 0,
             fecha_alta TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS destinos (
@@ -147,7 +142,7 @@ async def seed_destinations(groups: Iterable[dict[str, Any]]) -> None:
 
 
 async def enabled_destinations() -> list[Any]:
-    query = "SELECT * FROM destinos WHERE enabled = 1 AND status = 'controlled' AND chat_id IS NOT NULL AND bot_admin_verified = 1 AND can_manage_join_requests = 1"
+    query = "SELECT * FROM destinos WHERE enabled = 1 AND status = 'controlled' AND chat_id IS NOT NULL AND bot_admin_verified = 1 AND can_manage_join_requests = 1 AND filter_mode = 'join_request' AND (category NOT IN ('territory','age','country','hispanoamerica','feed') OR can_restrict_members = 1)"
     if _sqlite_mode():
         async with _require_sqlite().execute(query) as cursor:
             return await cursor.fetchall()
@@ -169,7 +164,7 @@ async def get_user(telegram_id: int) -> Any | None:
             row = await cursor.fetchone()
         return _decode_user(row)
     async with _require_pool().acquire() as conn:
-        return await conn.fetchrow("SELECT * FROM usuarios WHERE telegram_id = $1", telegram_id)
+        return _decode_user(await conn.fetchrow("SELECT * FROM usuarios WHERE telegram_id = $1", telegram_id))
 
 
 def _decode_user(row: Any | None) -> Any | None:
