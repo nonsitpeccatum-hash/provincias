@@ -10,7 +10,7 @@ class Roles(unittest.IsolatedAsyncioTestCase):
             self.db[uid]=dict(country_code=c,province=p,birth_year=y,age_range=a,assigned_groups=ids,estado=state)
         links={g['id']:'https://t.me/+testonly_'+g['id'] for g in cfg['groups'] if g['category'] in ('territory','age')}
         chats={k:-100000-i for i,k in enumerate(links)}
-        for p in (patch.dict(bot.os.environ,RGE_GROUP_LINKS=json.dumps(links),RGE_GROUP_CHATS=json.dumps(chats)),patch.object(bot,'ADMIN_IDS',{445}),patch.object(bot,'get_user',AsyncMock(side_effect=self.db.get)),patch.object(bot,'save_user',save),patch.object(bot,'InlineKeyboardButton',lambda label,**kw:NS(label=label,**kw)),patch.object(bot,'InlineKeyboardMarkup',lambda rows:rows)):
+        for p in (patch.dict(bot.os.environ,RGE_GROUP_LINKS=json.dumps(links),RGE_GROUP_CHATS=json.dumps(chats)),patch.object(bot,'ADMIN_IDS',{445}),patch.object(bot,'get_user',AsyncMock(side_effect=self.db.get)),patch.object(bot,'save_user',save),patch.object(bot,'InlineKeyboardButton',lambda label,**kw:NS(label=label,text=label,**kw)),patch.object(bot,'InlineKeyboardMarkup',lambda rows:rows)):
             p.start()
             self.addCleanup(p.stop)
         self.c.bot.get_chat_member.return_value=NS(can_restrict_members=True,status='member')
@@ -19,7 +19,12 @@ class Roles(unittest.IsolatedAsyncioTestCase):
         self.u.effective_message.text=str(year-n)
         await bot.year_message(self.u,self.c)
     def buttons(self):
-        return [r[0] for r in self.u.effective_message.reply_text.await_args.kwargs['reply_markup'] if hasattr(r[0],'url')]
+        out=[]
+        for call in reversed(self.u.effective_message.reply_text.await_args_list):
+            out.extend(r[0] for r in call.kwargs.get('reply_markup') or [] if hasattr(r[0],'url'))
+            if not call.kwargs.get('disable_notification'):
+                break
+        return out
     async def test_admin(self):
         self.u.effective_user.id=445
         for age in (19,36,49,60):
@@ -82,3 +87,19 @@ class Roles(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.u.effective_message.reply_text.await_args.kwargs.get('reply_markup'))
                 await bot.general_directory(self.u,self.c)
                 self.assertFalse(self.u.effective_message.reply_text.await_args.kwargs.get('reply_markup'))
+
+    async def test_layout(self):
+        rows=bot.countries_keyboard()
+        buttons=[b for row in rows for b in row]
+        self.assertEqual(len(buttons),len(cfg['countries']))
+        self.assertEqual(buttons[0].text,'🇪🇸 España')
+        self.assertEqual(len(set(b.text[:2] for b in buttons)),len(buttons))
+        with patch.dict(bot.os.environ,RGE_GENERAL_LINKS='{"theme_bears":"https://t.me/+testonly_bears"}'):
+            await self.age(25)
+            self.c.user_data=dict(country='ES',verified=True,birth_year=year-25,province='Burgos')
+            await bot.complete(self.u,self.c)
+            calls=self.u.effective_message.reply_text.await_args_list[-3:]
+            for call,heading in zip(calls,['Tu provincia','Tu rango de edad','Grupos generales']):
+                self.assertIn(heading,call.args[0])
+                self.assertEqual(1,sum(hasattr(row[0],'url') for row in call.kwargs['reply_markup']))
+            self.assertEqual(len(calls),3)

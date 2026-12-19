@@ -35,9 +35,20 @@ def keyboard(rows: list[list[InlineKeyboardButton]], back: str | None = None) ->
     return InlineKeyboardMarkup(rows)
 
 
+def flag(code: str) -> str:
+    return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
+
+
 def countries_keyboard() -> InlineKeyboardMarkup:
-    buttons = [InlineKeyboardButton(item["label"], callback_data=f"country:{item['id']}") for item in CONFIG["countries"]]
-    return keyboard([buttons[index:index + 2] for index in range(0, len(buttons), 2)], "start")
+    buttons = [InlineKeyboardButton(f"{flag(item['id'])} {item['label']}", callback_data=f"country:{item['id']}") for item in CONFIG["countries"]]
+    # Give long country names a full row, keeping the original order.
+    rows = []
+    for button in buttons:
+        if rows and len(rows[-1]) == 1 and max(len(rows[-1][0].text), len(button.text)) <= 16:
+            rows[-1].append(button)
+        else:
+            rows.append([button])
+    return InlineKeyboardMarkup(rows)
 
 
 def territories_keyboard(page: int = 0) -> InlineKeyboardMarkup:
@@ -87,7 +98,7 @@ def catalog():
             raise ValueError("Destino duplicado")
         row = dict(g, enabled=True, status="controlled", url=url, chat_id=chat)
         if key == "boys_presentacion":
-            row["label"] = "BOYS · Vestíbulo de presentación con foto"
+            row["label"] = "BOYS · Presentación con foto"
         if key == "theme_retos":
             row["label"] = "Retos Gay · La Fábrica del Pecado"
         if key == "territory_andalucia_occidental":
@@ -113,6 +124,40 @@ def menu_for(groups, admin=False, spain=False):
     return InlineKeyboardMarkup(rows)
 
 
+def group_cards(groups, *, admin=False, spain=False, province=None):
+    zones = [g for g in groups if g["category"] == "territory"]
+    ages = [g for g in groups if g["category"] == "age"]
+    general = [g for g in groups if g["category"] in {"theme", "boys"}]
+    cards = []
+    def add(title, items, actions=None):
+        rows = [[InlineKeyboardButton(g["label"], url=g["url"])] for g in items]
+        if actions:
+            rows.append(actions)
+        cards.append((title, rows))
+    if zones or (spain and not admin):
+        heading = "📍 *Provincias*" if admin else "📍 *Tu provincia*"
+        if not admin and province:
+            heading += f"  ·  {province}"
+        actions = None if admin else [InlineKeyboardButton("Cambiar provincia" if zones else "Elegir provincia", callback_data="change_province")]
+        add(heading, zones, actions)
+    if ages:
+        add("👥 *Rangos de edad*" if admin else "👥 *Tu rango de edad*", ages)
+    if general:
+        add("🌈 *Grupos generales*\nElige los que te interesen.", general)
+    if not cards:
+        cards.append(("No hay grupos disponibles para este perfil.", []))
+    cards[-1][1].append([InlineKeyboardButton("↩ Inicio", callback_data="start")])
+    return [(title, InlineKeyboardMarkup(rows)) for title, rows in cards]
+
+
+async def show_groups(update, groups, **options):
+    cards = group_cards(list(groups), **options)
+    await _reply(update, *cards[0])
+    for title, markup in cards[1:]:
+        await update.effective_message.reply_text(title, reply_markup=markup, parse_mode=ParseMode.MARKDOWN,
+                                                  disable_notification=True, disable_web_page_preview=True)
+
+
 def pending_check(context):
     return "country" in context.user_data and not context.user_data.get("verified")
 
@@ -122,7 +167,7 @@ async def directory(update, context):
     if uid not in ADMIN_IDS or pending_check(context) or not adult_profile(await get_user(uid)):
         await _reply(update, "Acceso reservado a administradores verificados. Usa /start para identificarte.")
         return
-    await _reply(update, "Administración · Grupos generales, de edad y territoriales", menu_for(catalog().values(), True))
+    await show_groups(update, catalog().values(), admin=True)
 
 
 def general_groups(registry):
@@ -133,7 +178,7 @@ async def general_directory(update, context):
     if pending_check(context) or not adult_profile(await get_user(update.effective_user.id)):
         await _reply(update, "Completa la comprobación de mayoría de edad con /start.")
         return
-    await _reply(update, "Grupos generales para adultos", menu_for(general_groups(catalog())))
+    await show_groups(update, general_groups(catalog()))
 
 
 async def retire_previous(api, uid, old, new, registry):
@@ -195,7 +240,7 @@ async def registered_profile(update, context, registry, *, age_step=False):
         return
     await save_user(uid, user.username, country, province, year, band["id"], ids)
     data.clear()
-    await _reply(update, f"Tu rango es *{band['label']}*. Aquí tienes tus grupos y los generales para adultos.", menu_for(groups, spain=country == "ES"))
+    await show_groups(update, groups, spain=country == "ES", province=province)
 
 
 async def preview(update, context):
@@ -211,14 +256,14 @@ async def preview(update, context):
         await _reply(update, "Prueba sin enlace. Mayoría de edad sin confirmar.")
         return
     band, groups = target_groups(CONFIG, "ES", None, year, list(catalog().values()))
-    await _reply(update, f"Prueba de usuario · España · {band['label']}", menu_for(groups))
+    await show_groups(update, groups)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.callback_query:
         await update.callback_query.answer()
     context.user_data.clear()
-    await _reply(update, "🌈 *Red Gay España*\n\nElige tu país. Para consultar tu ID escribe /miid.", countries_keyboard())
+    await _reply(update, "🌈 *Red Gay España*\n\nElige tu país para encontrar tus grupos.\n\nConsulta tu ID con /miid.", countries_keyboard())
 
 
 async def choose_country(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
