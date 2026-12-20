@@ -75,36 +75,75 @@ async def _reply(update: Update, text: str, markup: InlineKeyboardMarkup | None 
 
 
 
+CATALOG_ENV = "RGE_DESTINATIONS_20261220"
+
+
 def catalog():
-    """Keep the general directory separate from the age and territory map."""
+    """Only private deployment configuration contains invitations."""
     import re
-    links = json.loads(os.getenv("RGE_GROUP_LINKS", "{}"))
-    generals = json.loads(os.getenv("RGE_GENERAL_LINKS", "{}"))
+    current = os.environ.get(CATALOG_ENV)
+    if current is None and os.getenv("RAILWAY_ENVIRONMENT_ID"):
+        raise ValueError("Falta el catálogo privado del servicio")
+    if current is not None:
+        source = json.loads(current)
+    else:
+        # Keep isolated development fixtures compatible outside Railway.
+        legacy = json.loads(os.getenv("RGE_GROUP_LINKS", "{}"))
+        themes = json.loads(os.getenv("RGE_GENERAL_LINKS", "{}"))
+        source = {g["id"]: [g["label"], (themes if g["category"] in {"theme", "boys"} else legacy).get(g["id"])]
+                  for g in CONFIG["groups"]}
     chats = json.loads(os.getenv("RGE_GROUP_CHATS", "{}"))
     result = {}
     for g in CONFIG["groups"]:
         key = g["id"]
-        general = g["category"] in {"theme", "boys"}
-        if not (general or g["category"] == "age" or
-                (g["category"] == "territory" and g["status"] == "controlled")):
+        if key not in source or g["category"] not in {"theme", "boys", "territory", "age", "hispanoamerica"}:
             continue
-        url = (generals if general else links).get(key, "")
-        if not re.fullmatch(r"https://t\.me/\+[\w-]{12,64}", url, re.ASCII):
+        label, url = source[key]
+        if not url and current is None:
             continue
+        if not isinstance(label, str) or not label.strip() or not re.fullmatch(r"https://t\.me/\+[\w-]{12,64}", url, re.ASCII):
+            raise ValueError("Nombre o invitación no válidos")
         chat = chats.get(key)
         if chat is not None and (type(chat) is not int or chat >= 0):
             raise ValueError("ID de grupo no válido")
         if any(x["url"] == url or (chat and x["chat_id"] == chat) for x in result.values()):
             raise ValueError("Destino duplicado")
-        row = dict(g, enabled=True, status="controlled", url=url, chat_id=chat)
-        if key == "boys_presentacion":
-            row["label"] = "BOYS · Presentación con foto"
-        if key == "theme_retos":
-            row["label"] = "Retos Gay · La Fábrica del Pecado"
-        if key == "territory_andalucia_occidental":
-            row["label"] = "Andalucía, Ceuta y Melilla"
-        result[key] = row
+        result[key] = dict(g, enabled=True, status="controlled", label=label, url=url, chat_id=chat)
+    if current is not None and (set(source) != set(result) or not result):
+        raise ValueError("Catálogo incompleto o desconocido")
     return result
+
+
+def verify_catalog():
+    """In-memory release checks. No users, database mutations or Telegram calls."""
+    groups = list(catalog().values())
+    def require(ok):
+        if not ok:
+            raise RuntimeError("Falló la comprobación de destinos")
+    def count(items, kind):
+        return sum(g["category"] == kind for g in items)
+    def profile(country, province, age):
+        return target_groups(CONFIG, country, province, date.today().year - age, groups)[1]
+    require(len(groups) == 32 and len(general_groups({g["id"]: g for g in groups})) == 10)
+    require(count(groups, "territory") == 17 and count(groups, "age") == 4 and count(groups, "hispanoamerica") == 1)
+    for zone in territory_options(CONFIG):
+        for province in zone["coverage"]:
+            matches = [g["id"] for g in profile("ES", province, 25) if g["category"] == "territory"]
+            require(matches == [zone["id"]])
+    for age, expected in ((18,"18_30"), (30,"18_30"), (31,"31_40"), (40,"31_40"),
+                          (41,"41_50"), (50,"41_50"), (51,"50_plus")):
+        selected = profile("ES", "Madrid", age)
+        require([g["age_range"] for g in selected if g["category"] == "age"] == [expected])
+        require(len(selected) == 12 and len(profile("MX", None, age)) == 12)
+    require(not profile("ES", "Madrid", 17) and not profile("MX", None, 17))
+    require(count(profile("MX", None, 25), "hispanoamerica") == 1)
+    cards = group_cards(groups, admin=True)
+    links = [b.url for _, markup in cards for row in markup.inline_keyboard for b in row if b.url]
+    require(len(links) == len(set(links)) == len(groups))
+    LOGGER.warning("RGE 20261220 OK: 32 destinos, 17 zonas, 4 edades, 10 generales, 1 regional. "
+                   "ES/MX, fronteras 18/30/31/40/41/50/51, menor 0, vista admin 32. "
+                   "Admins configurados: %d. Grupos con ID: %d. Avisos OFF.",
+                   len(ADMIN_IDS), sum(bool(g["chat_id"]) for g in groups))
 
 
 async def my_id(update, context):
@@ -126,6 +165,7 @@ def menu_for(groups, admin=False, spain=False):
 
 def group_cards(groups, *, admin=False, spain=False, province=None):
     zones = [g for g in groups if g["category"] == "territory"]
+    regions = [g for g in groups if g["category"] == "hispanoamerica"]
     ages = [g for g in groups if g["category"] == "age"]
     general = [g for g in groups if g["category"] in {"theme", "boys"}]
     cards = []
@@ -140,6 +180,8 @@ def group_cards(groups, *, admin=False, spain=False, province=None):
             heading += f"  ·  {province}"
         actions = None if admin else [InlineKeyboardButton("Cambiar provincia" if zones else "Elegir provincia", callback_data="change_province")]
         add(heading, zones, actions)
+    if regions:
+        add("🌎 *Hispanoamérica*", regions)
     if ages:
         add("👥 *Rangos de edad*" if admin else "👥 *Tu rango de edad*", ages)
     if general:
@@ -470,8 +512,10 @@ async def notice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_startup(application: Application) -> None:
-    if application.bot.username.lower() not in {"redgaybot", "redgayespanabot"}:
+    if application.bot.username.lower() != "redgayespanabot":
         raise RuntimeError("Identidad del bot no autorizada")
+    if os.getenv(CATALOG_ENV):
+        verify_catalog()
     await init_pool()
     await seed_destinations(CONFIG["groups"])
 
