@@ -26,6 +26,10 @@ for noisy in ("httpx", "httpcore", "telegram"):
 LOGGER = logging.getLogger(__name__)
 CONFIG: dict[str, Any] = {}
 ADMIN_IDS = {int(value) for value in os.getenv("ADMIN_TELEGRAM_IDS", "").split(",") if value.strip().isdigit()}
+# Fail closed: removal actions remain limited to the explicit test allowlist.
+# Removing this restriction requires a separately reviewed code change.
+RGE_TRANSITION_TEST_ONLY = True
+RGE_TRANSITION_TEST_IDS = {int(value) for value in os.getenv("RGE_TRANSITION_TEST_IDS", "").split(",") if value.strip().isdigit()}
 NOTIFICATIONS_ENABLED = False
 
 
@@ -223,10 +227,23 @@ async def general_directory(update, context):
     await show_groups(update, general_groups(catalog()))
 
 
+def transition_allowed(uid, changes):
+    return not (
+        RGE_TRANSITION_TEST_ONLY and uid not in RGE_TRANSITION_TEST_IDS
+        and any(changes[action] for action in ("age_ban", "province_kick_unban"))
+    )
+
+
 async def retire_previous(api, uid, old, new, registry):
     if uid in ADMIN_IDS:
         return True
     changes = membership_transition(old, new, CONFIG)
+    if not transition_allowed(uid, changes):
+        LOGGER.info("Cambio pendiente: modo de prueba aislado")
+        return False
+    if RGE_TRANSITION_TEST_ONLY and sum(len(changes[action]) for action in ("age_ban", "province_kick_unban")) > 1:
+        LOGGER.info("Cambio pendiente: más de una retirada en la misma prueba")
+        return False
     for action in ("age_ban", "province_kick_unban"):
         for key in changes[action]:
             group = registry.get(key)
@@ -425,8 +442,27 @@ async def complete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # La política de transición necesita solo categoría e id de los destinos, incluidos los previos.
     action_config = {**CONFIG, "groups": CONFIG["groups"] + available}
     transitions = membership_transition(previous_ids, target_ids, action_config)
+    if not transition_allowed(user.id, transitions):
+        LOGGER.info("Cambio pendiente: modo de prueba aislado")
+        await _reply(update, "Cambio pendiente de verificación. Conservamos tu asignación anterior.")
+        return
+    if RGE_TRANSITION_TEST_ONLY and any(transitions[action] for action in ("age_ban", "province_kick_unban")):
+        LOGGER.info("Cambio pendiente: ruta heredada no habilitada para pruebas")
+        await _reply(update, "Cambio pendiente de verificación. Conservamos tu asignación anterior.")
+        return
+    if not actions_enabled() and any(transitions[action] for action in ("age_ban", "province_kick_unban")):
+        LOGGER.info("Cambio pendiente: operaciones de membresía desactivadas")
+        await _reply(update, "Cambio pendiente de verificación. Conservamos tu asignación anterior.")
+        return
     destination_by_id = {item["id"]: item for item in available}
     operations = await apply_transition(context.bot, user.id, transitions, destination_by_id)
+    confirmed = {"province_kick_unban": "Expulsado y desbloqueado",
+                 "age_ban": "Expulsado y bloqueado por cambio de edad"}
+    if any(operations.get(key) != confirmed[action]
+           for action in confirmed for key in transitions[action]):
+        LOGGER.warning("Cambio pendiente: transición sin confirmación completa")
+        await _reply(update, "Cambio pendiente de verificación. Conservamos tu asignación anterior.")
+        return
     await save_user(user.id, user.username, country, province, birth_year, selected_range["id"], target_ids)
 
     lines = [f"✅ Perfil guardado. Rango: *{selected_range['label']}*."]
@@ -559,3 +595,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
